@@ -1,0 +1,84 @@
+/* Servidor online do Legends of the Arena / Arena Faísca
+   - Sem dependências (só Node 18+). WebSocket implementado à mão (RFC 6455).
+   - Lobby global (presença, chat, amigos, clubes) + salas de partida.
+   - Salas "arena-*" são divididas automaticamente em partidas menores (padrão 6 jogadores);
+     assim 18 pessoas conectadas viram 3 partidas de 6.
+   Variáveis: PORT, MAX_CONN, MATCH_SIZE, ALLOWED_ORIGINS (lista separada por vírgula). */
+'use strict';
+const http=require('http'),crypto=require('crypto'),fs=require('fs'),path=require('path');
+const PORT=+process.env.PORT||8080,MAX_CONN=+process.env.MAX_CONN||300,MATCH_SIZE=+process.env.MATCH_SIZE||6;
+const ORIGINS=(process.env.ALLOWED_ORIGINS||'').split(',').map(s=>s.trim()).filter(Boolean);
+const CAPS=[[/raid|duelo|duel|1v1/,2],[/solo|congelante|battle|royale/,10]];
+const conns=new Map(),shards=new Map();let nextId=1;
+const GUID='258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
+
+/* ---------- HTTP ---------- */
+const server=http.createServer((req,res)=>{
+  const u=req.url.split('?')[0];
+  if(u==='/health'||u==='/stats'){res.writeHead(200,{'Content-Type':'application/json','Access-Control-Allow-Origin':'*'});return res.end(JSON.stringify({ok:true,online:conns.size,rooms:shards.size,uptime:Math.round(process.uptime())}))}
+  if(u==='/'||u==='/index.html'){const f=path.join(__dirname,'public','index.html');
+    if(fs.existsSync(f)){res.writeHead(200,{'Content-Type':'text/html; charset=utf-8'});return fs.createReadStream(f).pipe(res)}
+    res.writeHead(200,{'Content-Type':'text/plain; charset=utf-8'});return res.end('Servidor do Legends of the Arena no ar. Online agora: '+conns.size+'\nColoque o jogo em servidor/public/index.html para servir o jogo daqui também.')}
+  res.writeHead(404);res.end('not found')});
+
+/* ---------- WebSocket (RFC 6455) ---------- */
+server.on('upgrade',(req,sock)=>{
+  const key=req.headers['sec-websocket-key'],org=req.headers.origin||'';
+  if(!key||req.headers.upgrade.toLowerCase()!=='websocket'){sock.destroy();return}
+  if(ORIGINS.length&&org&&org!=='null'&&!ORIGINS.includes(org)){sock.write('HTTP/1.1 403 Forbidden\r\n\r\n');sock.destroy();return}
+  if(conns.size>=MAX_CONN){sock.write('HTTP/1.1 503 Service Unavailable\r\n\r\n');sock.destroy();return}
+  const acc=crypto.createHash('sha1').update(key+GUID).digest('base64');
+  sock.write('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: '+acc+'\r\n\r\n');
+  sock.setNoDelay(true);
+  const c={id:'p'+(nextId++).toString(36)+crypto.randomBytes(3).toString('hex'),sock,buf:Buffer.alloc(0),frag:null,rooms:new Map(),pres:new Map(),alive:Date.now(),tok:400,tk:Date.now(),last:{}};
+  conns.set(c.id,c);
+  sock.on('data',d=>{try{c.buf=Buffer.concat([c.buf,d]);if(c.buf.length>40000){close(c);return}parse(c)}catch(e){close(c)}});
+  sock.on('close',()=>drop(c));sock.on('error',()=>drop(c));
+  send(c,{t:'hello',id:c.id,online:conns.size,matchSize:MATCH_SIZE});
+});
+function frame(op,payload){const L=payload.length;let h;
+  if(L<126){h=Buffer.from([0x80|op,L])}else if(L<65536){h=Buffer.alloc(4);h[0]=0x80|op;h[1]=126;h.writeUInt16BE(L,2)}else{h=Buffer.alloc(10);h[0]=0x80|op;h[1]=127;h.writeBigUInt64BE(BigInt(L),2)}
+  return Buffer.concat([h,payload])}
+function send(c,o){if(c.sock.destroyed)return;try{c.sock.write(frame(1,Buffer.from(JSON.stringify(o))))}catch(e){}}
+function close(c){try{c.sock.write(frame(8,Buffer.alloc(0)))}catch(e){}try{c.sock.destroy()}catch(e){}drop(c)}
+function parse(c){
+  for(;;){const b=c.buf;if(b.length<2)return;const fin=!!(b[0]&0x80),op=b[0]&15,masked=!!(b[1]&0x80);let len=b[1]&127,off=2;
+    if(len===126){if(b.length<4)return;len=b.readUInt16BE(2);off=4}else if(len===127){if(b.length<10)return;len=Number(b.readBigUInt64BE(2));off=10}
+    if(len>16384){close(c);return}
+    if(!masked){close(c);return}
+    if(b.length<off+4+len)return;
+    const mask=b.slice(off,off+4);const data=Buffer.from(b.slice(off+4,off+4+len));for(let i=0;i<len;i++)data[i]^=mask[i&3];
+    c.buf=b.slice(off+4+len);
+    if(op===8){close(c);return}
+    if(op===9){try{c.sock.write(frame(10,data))}catch(e){}continue}
+    if(op===10){c.alive=Date.now();continue}
+    if(op===1||op===0){if(op===1)c.frag=[];c.frag=(c.frag||[]);c.frag.push(data);if(fin){const txt=Buffer.concat(c.frag).toString('utf8');c.frag=null;c.alive=Date.now();handle(c,txt)}}
+  }}
+/* ---------- salas ---------- */
+const capOf=name=>{if(!/^arena-/.test(name))return 0;for(const [re,n] of CAPS)if(re.test(name))return Math.min(n,MATCH_SIZE>6?MATCH_SIZE:n);return MATCH_SIZE};
+function joinRoom(c,name){
+  leaveRoom(c,name);const cap=capOf(name);let sh=null;
+  if(cap){for(let k=0;k<500;k++){const key=name+'#'+k,s=shards.get(key);if(!s){sh={key,logical:name,members:new Set(),timer:null};shards.set(key,sh);break}if(s.members.size<cap){sh=s;break}}}
+  else{sh=shards.get(name);if(!sh){sh={key:name,logical:name,members:new Set(),timer:null};shards.set(name,sh)}if(name==='lobby'||/^amg-/.test(name)){if(sh.members.size>=(name==='lobby'?MAX_CONN:16))return false}}
+  if(!sh)return false;sh.members.add(c.id);c.rooms.set(name,sh.key);queue(sh);return true}
+function leaveRoom(c,name){const k=c.rooms.get(name);if(!k)return;c.rooms.delete(name);c.pres.delete(name);const s=shards.get(k);if(!s)return;s.members.delete(c.id);if(!s.members.size){clearTimeout(s.timer);shards.delete(k)}else queue(s)}
+function queue(s){if(s.timer)return;s.timer=setTimeout(()=>{s.timer=null;const peers=[];for(const id of s.members){const m=conns.get(id);if(m)peers.push({peer:id,kind:'viewer',presence:m.pres.get(s.logical)||{}})}
+  const msg={t:'peers',r:s.logical,peers};for(const id of s.members){const m=conns.get(id);if(m)send(m,msg)}},s.logical==='lobby'?400:90)}
+function drop(c){if(!conns.has(c.id))return;conns.delete(c.id);for(const n of [...c.rooms.keys()])leaveRoom(c,n)}
+const okCh=s=>typeof s==='string'&&/^[a-z0-9_-]{1,16}$/i.test(s),okRoom=s=>typeof s==='string'&&/^[\w\-.:|]{1,90}$/.test(s);
+const CHLIM={chat:900,cchat:700,amigo:300,clube:150};
+function handle(c,txt){
+  const now=Date.now();c.tok=Math.min(600,c.tok+(now-c.tk)*0.3);c.tk=now;if(--c.tok<0){return}
+  let m;try{m=JSON.parse(txt)}catch(e){return}if(!m||typeof m!=='object')return;
+  const r=m.r;
+  if(m.t==='join'){if(!okRoom(r))return;const ok=joinRoom(c,r);send(c,{t:ok?'joined':'full',r})}
+  else if(m.t==='leave'){if(okRoom(r))leaveRoom(c,r)}
+  else if(m.t==='pres'){if(!c.rooms.has(r))return;const p=m.p;if(!p||typeof p!=='object'||JSON.stringify(p).length>2500)return;c.pres.set(r,p);const s=shards.get(c.rooms.get(r));if(s)queue(s)}
+  else if(m.t==='emit'){const k=c.rooms.get(r);if(!k||!okCh(m.ch))return;const lim=CHLIM[m.ch];if(lim){if(now-(c.last[m.ch]||0)<lim)return;c.last[m.ch]=now}
+    const s=shards.get(k);if(!s)return;const d=m.d;if(JSON.stringify(d===undefined?null:d).length>4000)return;
+    const out={t:'msg',r:s.logical,ch:m.ch,d,from:c.id};for(const id of s.members){const x=conns.get(id);if(x)send(x,out)}}
+  else if(m.t==='ping')send(c,{t:'pong',online:conns.size});
+}
+setInterval(()=>{const now=Date.now();for(const c of conns.values()){if(now-c.alive>70000){close(c);continue}try{c.sock.write(frame(9,Buffer.alloc(0)))}catch(e){}}},25000);
+server.listen(PORT,()=>console.log('Servidor do jogo ouvindo na porta '+PORT));
+module.exports=server;
